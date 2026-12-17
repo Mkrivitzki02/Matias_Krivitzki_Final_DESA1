@@ -1,0 +1,63 @@
+ROBOT OPERATIONS MONITOR — CAMBIOS REALIZADOS
+=============================================
+
+1. ARQUITECTURA (MVVM + Repository)
+- App.kt: contenedor único por proceso (ApiClient, Room, repositorios).
+- Repositorios como contrato + implementación (el ViewModel solo conoce las interfaces;
+  App.kt elige las implementaciones):
+  - RobotRepository (interfaz) / RoomRobotRepository: Room es la única fuente de verdad.
+    refresh() hace el GET y reemplaza la flota; solicitarOperacion() devuelve
+    Accepted / Rejected / Unknown.
+  - OperatorRepository (interfaz) / ApiOperatorRepository: consulta auxiliar de operador
+    (PUBLIC o MOCK según mock_config.json).
+- data/OperationRules: reglas puras (crítico y motivo de bloqueo), con tests.
+- ui/RobotViewModel: un StateFlow<FleetUiState>. La Activity lo recolecta con
+  collectAsStateWithLifecycle(). La pantalla no toca Retrofit ni Room.
+- Carga inicial en init del ViewModel: una vez, no por recomposición ni por rotación.
+  "Actualizar" ignora toques mientras hay una consulta en curso.
+- El mock y su configuración externa no se modificaron.
+
+2. PERSISTENCIA Y FALLOS
+- DAO: @Transaction reemplazarFlota() = DELETE + INSERT + hora de sincronización, atómico.
+  Si algo falla (ej. ID repetido) se deshace todo y queda la flota anterior.
+- Nueva tabla sync_info (hora de la última consulta exitosa). Distingue "flota vacía confirmada"
+  de "nunca se cargó", incluso tras la muerte del proceso. Versión 1: la base original nunca se creó.
+- Errores: HttpException (503), IOException (timeout, red, mock_config inválido) y JSON inválido
+  NO tocan Room. Se atrapan errores esperados, no Exception.
+- Estados: Carga inicial / Flota vacía confirmada / Error sin datos / Datos (+ aviso
+  "Error al actualizar... se muestran los últimos datos válidos").
+
+3. FILTRO
+- Todos / Críticos (ERROR o batería < 20). combine(Room, filtro, búsqueda): se actualiza al
+  cambiar el filtro o la flota.
+- Filtro y búsqueda en SavedStateHandle: sobreviven a rotación y a muerte del proceso.
+- Búsqueda con debounce de 300 ms.
+
+4. SOLICITUDES
+- OperationRules.motivoBloqueo: IDLE, batería >= 20, telemetría <= 30 s desde updatedAt, nada
+  en curso. Lo usa el botón (deshabilitado con el motivo visible) y también solicitar() en el
+  ViewModel antes de enviar.
+- Anti-duplicado: chequeo + marca "en curso" en un solo update{} atómico por robot.
+- Resultados: En curso / Aceptada por el gateway (no confirma ejecución física) / Rechazada
+  explícitamente / Resultado desconocido (timeout o error de red).
+- Nunca se reenvía sola. Vive en viewModelScope: sigue tras rotar y al volver de segundo plano.
+- Reloj de 1 s en el ViewModel: a los 30 s el botón se bloquea solo.
+- Decisión: tras "Resultado desconocido" se permite reintentar a mano (la consigna pide solo las
+  4 condiciones), con aviso de que la anterior pudo haberse registrado.
+- Limitación declarada (no exigida): las solicitudes no se persisten tras la muerte del proceso.
+
+OTROS
+- proguard-rules.pro: regla para LocalLifecycleOwner (Lifecycle 2.8.3 + Compose 1.6). Sin ella,
+  la build Release (minificada) se cierra al abrir. Verificado en el emulador.
+- Hora con DateTimeFormatter constante (no se crea un formateador por recomposición).
+- Dependencias SOLO de test: junit 4.13.2, androidx.test.ext:junit 1.2.1, androidx.test:runner 1.6.2.
+- cambiar-mock.sh: equivalente macOS/Linux de cambiar-mock.ps1.
+- .gitignore.
+
+PRUEBAS
+- Unitarias (8): ./gradlew testDebugUnitTest  -> límites 20/19 %, 30 s/30,001 s, IDLE, en curso,
+  críticos, los 4 estados.
+- Instrumentadas (5): ./gradlew connectedDebugAndroidTest -> reemplazo atómico, lista vacía,
+  timeout/503 no borran, IDs repetidos no tocan Room.
+- Emulador: todos los escenarios de escenarios/. Contadores del Logcat (tag RobotMock): rotar no
+  repite el GET; triple toque = 1 POST; rotar con POST en curso = 1 POST y el resultado llega.
